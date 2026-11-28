@@ -6,7 +6,7 @@
 
 Decrypt FairPlay-encrypted IPAs (main executable, frameworks and app extensions) on a stock iPhone, using only a development-signed helper app (FairPlayed) and Developer Mode.
 
-Tested on a stock iPhone running **iOS 27.0.1**.
+Tested on a stock iPhone/iPad running **iOS/iPadOS 27.x**.
 
 ```
 IPA (encrypted)  ──embed──▶  FairPlayed.app/EmbeddedPayload/<App>/  ──install──▶  iPhone
@@ -74,7 +74,7 @@ export TARGET_APP_BUNDLE_ID="the.bundle.identifier.from.ipatool"
 ./fpdecrypt.sh --download "$TARGET_APP_BUNDLE_ID"
 ```
 
-`--download` runs `ipatool download --purchase` and saves the input as `FairPlayed/out/encrypted.ipa`. The Apple ID must own a license for the target app.
+`--download` runs `ipatool download --purchase` (repeatable or comma-separated for batch downloads using `--jobs N`, default `4`) and saves downloaded packages under `FairPlayed/out/downloads/`. The Apple ID must own a license for each target app.
 
 ### Use an IPA you already have
 
@@ -102,7 +102,16 @@ Normally no options are required after the one-time Xcode signing setup. If devi
   --fairplayed-bundle-id "com.m0u.fairplayed"
 ```
 
-Run `./fpdecrypt.sh --help` for all options. The equivalent environment variables are `DEVICE`, `TEAM_ID`, `FAIRPLAYED_BUNDLE_ID`, and `PLATFORM`.
+Run `./fpdecrypt.sh --help` for all options. Equivalent environment variables include `DEVICE`, `TEAM_ID`, `FAIRPLAYED_BUNDLE_ID`, `PLATFORM`, `DOWNLOAD_JOBS`, `COALESCE_WAIT_SEC`, `MAX_BATCH_WAIT_SEC`, `MAX_BATCH_MB`, `SKIP_TRUST_PROMPT`, `NO_ACTIVATE`, `MACHOS_ONLY`, and `RESTORE_SIDECAR`.
+
+### Batch, Sidecar & Speed Options
+
+- **Pipelined Downloads & Dynamic ETA Batching**: Pass multiple `.ipa` files or multiple `--download <bundle-id>` arguments (or comma-separated IDs) in one command. `fpdecrypt.sh` downloads concurrently in the background (`--jobs N` / `DOWNLOAD_JOBS`, default `4`) while estimating each active download's remaining ETA from real-time progress and byte rate:
+  - Fast-finishing downloads (ETA within `--coalesce-wait`, default `20`s, capped by `--max-batch-wait`, default `45`s and `--max-batch-mb`, default `1200` MB) are coalesced into the **same** FairPlayed batch to minimize builds and Sidecar screen switches.
+  - If remaining downloads are much slower (`ETA > 20s`), the already-downloaded batch starts decrypting on device immediately while slow/large downloads continue in parallel in the background.
+- `--machos-only` / `--no-machos-only` (`MACHOS_ONLY=1|0`): Enabled by default (`1`) when `zip` is installed. Uses `embed_ipa.sh --slim` (in parallel across batch IPAs) to stage only `Info.plist`, `SC_Info/`, and encrypted Mach-Os onto the device, exports decrypted Mach-Os with fast compression (`FPD_ZIP_LEVEL=1`) to minimize USB pull time, and pipelines background `cp` + `zip` patching + verification on macOS across pulled apps. Pass `--no-machos-only` to embed and repack the full `.app` on device.
+- `--restore-sidecar` / `--no-restore-sidecar` (`RESTORE_SIDECAR=auto|1|0`): Defaults to `auto`. Checks whether the target device is an iPad currently running Sidecar (`ContinuityDisplay` / `Sidecar`); if not (e.g., iPhone, or an iPad with Sidecar closed), it does nothing. When iPad Sidecar is active, it brings `com.apple.sidecar` back to the foreground automatically after FairPlayed initializes.
+- `--no-activate` (`NO_ACTIVATE=1`): Passes `--no-activate` to `devicectl device process launch`.
 
 After installing FairPlayed, the script pauses and asks you to verify the developer certificate on the iPhone under **Settings → General → VPN & Device Management → Developer App**. Press Enter only after the certificate is trusted. On later runs, this pause can be skipped with `--skip-trust-prompt` or `SKIP_TRUST_PROMPT=1`.
 
@@ -121,7 +130,7 @@ After installing FairPlayed, the script pauses and asks you to verify the develo
 
 If some binaries fail to decrypt, the output is named `<App>-PARTIAL.ipa` and those binaries keep their original encrypted contents. The full device log is saved to `FairPlayed/out/export-<App>.txt`, and the complete Xcode log is saved to `FairPlayed/out/build.log`.
 
-One FairPlayed build handles one target app. Run the script again for the next IPA.
+One FairPlayed build can embed and decrypt multiple target apps at once unless two queued IPAs share the same `.app` directory basename, in which case `fpdecrypt.sh` splits them into consecutive batches automatically.
 
 ### Verifying an IPA
 
@@ -168,7 +177,7 @@ FairPlayed/
 
 ## Limitations
 
-- **One target per build.** The target must sit in FairPlayed's installed bundle. An IPA copied to the device after installation cannot be decrypted.
+- **Batch payload constraints.** Targets must sit inside FairPlayed's installed bundle at build time (no post-install sideloaded IPA decryption). Two apps with the same `.app` basename or exceeding `--max-batch-mb` are split into consecutive batches automatically.
 - **arm64 slices only.** watchOS content is skipped.
 - **Licensed Apple ID required.** Without a matching account FairPlay returns `EPERM`, `-42004` or `-42110`.
 - **Confirmed only on iOS 27.0.1.** The `cryptid=2` exception was read from macOS XNU source and confirmed by behavior on this device. Other versions are untested.

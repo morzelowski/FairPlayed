@@ -411,31 +411,60 @@ static NSString *WorkDir(void) {
 + (void)embeddedExport {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *root = [self embeddedRoot];
+    BOOL machosOnly = NSProcessInfo.processInfo.environment[@"FPD_MACHOS_ONLY"] != nil;
+    NSString *outDir = [DocsDir() stringByAppendingPathComponent:@"Decrypted"];
+    if (NSProcessInfo.processInfo.environment[@"FPD_CLEAN_OUT"]) {
+        [fm removeItemAtPath:outDir error:nil];
+    }
+    [fm createDirectoryAtPath:outDir withIntermediateDirectories:YES attributes:nil error:nil];
     for (NSString *name in [fm contentsOfDirectoryAtPath:root error:nil]) @autoreleasepool {
         NSString *src = [root stringByAppendingPathComponent:name];
         NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[src stringByAppendingPathComponent:@"Info.plist"]];
         if (!info) { FPLog(@"[%@] no Info.plist; not a full app copy, skipping export", name); continue; }
-        FPLog(@"=== export %@ (%@ %@) ===", name, info[@"CFBundleIdentifier"], info[@"CFBundleShortVersionString"]);
+        FPLog(@"=== export %@ (%@ %@)%s ===", name, info[@"CFBundleIdentifier"], info[@"CFBundleShortVersionString"],
+              machosOnly ? " [machos-only]" : "");
         NSString *work = [WorkDir() stringByAppendingPathComponent:[@"export-" stringByAppendingString:name]];
         NSString *appDst = [[work stringByAppendingPathComponent:@"Payload"] stringByAppendingPathComponent:[name stringByAppendingPathExtension:@"app"]];
         [fm removeItemAtPath:work error:nil];
-        // The app sandbox denies reading SC_Info contents even inside our own bundle (only fairplayd needs them),
-        // and a decrypted IPA does not need them either: copy everything else, tolerating unreadable files.
-        NSMutableArray *skipped = [NSMutableArray array];
-        [self copyTree:src to:appDst skipped:skipped];
-        FPLog(@"copied bundle; skipped %lu item(s): %@", (unsigned long)skipped.count, [skipped componentsJoinedByString:@", "]);
+        if (machosOnly) {
+            [fm createDirectoryAtPath:appDst withIntermediateDirectories:YES attributes:nil error:nil];
+        } else {
+            // The app sandbox denies reading SC_Info contents even inside our own bundle (only fairplayd needs them),
+            // and a decrypted IPA does not need them either: copy everything else, tolerating unreadable files.
+            NSMutableArray *skipped = [NSMutableArray array];
+            [self copyTree:src to:appDst skipped:skipped];
+            FPLog(@"copied bundle; skipped %lu item(s): %@", (unsigned long)skipped.count, [skipped componentsJoinedByString:@", "]);
+        }
         int dec = 0, plain = 0, fail = 0;
         NSMutableArray *failed = [NSMutableArray array];
         for (NSString *rel in [self machOsUnder:src]) @autoreleasepool {
-            int r = fp_decrypt_file([src stringByAppendingPathComponent:rel].fileSystemRepresentation,
-                                    [appDst stringByAppendingPathComponent:rel].fileSystemRepresentation, core_log, NULL);
+            NSString *srcFile = [src stringByAppendingPathComponent:rel];
+            if (machosOnly) {
+                fp_slice_t sl[FP_MAX_SLICES]; int n = 0; char perr[128] = {0};
+                if (fp_parse(srcFile.fileSystemRepresentation, sl, FP_MAX_SLICES, &n, perr, sizeof perr) == 0) {
+                    BOOL anyEnc = NO;
+                    for (int i = 0; i < n; i++) {
+                        if (sl[i].has_enc && sl[i].cryptid) { anyEnc = YES; break; }
+                    }
+                    if (!anyEnc) {
+                        plain++;
+                        FPLog(@"  [plain]     %@", rel);
+                        continue;
+                    }
+                }
+            }
+            NSString *dstFile = [appDst stringByAppendingPathComponent:rel];
+            if (machosOnly) [fm createDirectoryAtPath:dstFile.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+            int r = fp_decrypt_file(srcFile.fileSystemRepresentation,
+                                    dstFile.fileSystemRepresentation, core_log, NULL);
+            if (machosOnly && r != 0) [fm removeItemAtPath:dstFile error:nil];
             if (r == 0) dec++; else if (r == 1) plain++; else { fail++; [failed addObject:rel]; }
             FPLog(@"  %@ %@", r == 0 ? @"[DECRYPTED]" : r == 1 ? @"[plain]    " : @"[FAILED]   ", rel);
         }
-        NSString *outDir = [DocsDir() stringByAppendingPathComponent:@"Decrypted"];
-        [fm createDirectoryAtPath:outDir withIntermediateDirectories:YES attributes:nil error:nil];
-        NSString *ipa = [outDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@%@.ipa", name, fail ? @"-PARTIAL" : @"-decrypted"]];
-        [fm removeItemAtPath:ipa error:nil];
+        NSString *tag = machosOnly ? @"-machos" : @"";
+        [fm removeItemAtPath:[outDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@%@-decrypted.ipa", name, tag]] error:nil];
+        [fm removeItemAtPath:[outDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@%@-PARTIAL.ipa", name, tag]] error:nil];
+        NSString *ipa = [outDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@%@%@.ipa", name, tag, fail ? @"-PARTIAL" : @"-decrypted"]];
         char zerr[512] = {0};
         int zr = zip_create_from_dir(work.fileSystemRepresentation, ipa.fileSystemRepresentation, zerr, sizeof zerr);
         [fm removeItemAtPath:work error:nil];
@@ -456,20 +485,45 @@ static NSString *WorkDir(void) {
 }
 
 + (void)runEnvironment {
-    NSDictionary *env = NSProcessInfo.processInfo.environment;
-    NSString *mode = env[@"FPD_AUTORUN"];
-    if (!mode) return;
-    [self logEnvironment];
-    if ([mode isEqualToString:@"installed"] || [mode isEqualToString:@"all"])
-        [self probeInstalledAppsMatching:env[@"FPD_FILTER"] export:env[@"FPD_EXPORT"] != nil];
-    if ([mode isEqualToString:@"embedded"] || [mode isEqualToString:@"all"])
-        [self embeddedExperiment];
-    if ([mode isEqualToString:@"export"])
-        [self embeddedExport];
-    if ([mode isEqualToString:@"ipa"] || [mode isEqualToString:@"all"])
-        [self processAllDocumentsIPAs];
-    FPLog(@"== autorun finished ==");
-    if (env[@"FPD_EXIT"]) exit(0);
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSDictionary *env = NSProcessInfo.processInfo.environment;
+        NSString *mode = env[@"FPD_AUTORUN"];
+        if (!mode) return;
+        __block UIBackgroundTaskIdentifier bgTask = UIBackgroundTaskInvalid;
+        BOOL useUIKitBg = (env[@"FPD_HEADLESS"] == nil);
+        if (useUIKitBg) {
+            void (^startBg)(void) = ^{
+                bgTask = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"FairPlayedAutorun" expirationHandler:^{
+                    if (bgTask != UIBackgroundTaskInvalid) {
+                        [UIApplication.sharedApplication endBackgroundTask:bgTask];
+                        bgTask = UIBackgroundTaskInvalid;
+                    }
+                }];
+            };
+            if ([NSThread isMainThread]) startBg();
+            else dispatch_sync(dispatch_get_main_queue(), startBg);
+        }
+        [self logEnvironment];
+        if ([mode isEqualToString:@"installed"] || [mode isEqualToString:@"all"])
+            [self probeInstalledAppsMatching:env[@"FPD_FILTER"] export:env[@"FPD_EXPORT"] != nil];
+        if ([mode isEqualToString:@"embedded"] || [mode isEqualToString:@"all"])
+            [self embeddedExperiment];
+        if ([mode isEqualToString:@"export"])
+            [self embeddedExport];
+        if ([mode isEqualToString:@"ipa"] || [mode isEqualToString:@"all"])
+            [self processAllDocumentsIPAs];
+        FPLog(@"== autorun finished ==");
+        if (useUIKitBg) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (bgTask != UIBackgroundTaskInvalid) {
+                    [UIApplication.sharedApplication endBackgroundTask:bgTask];
+                    bgTask = UIBackgroundTaskInvalid;
+                }
+            });
+        }
+        if (env[@"FPD_EXIT"]) exit(0);
+    });
 }
 
 @end
@@ -576,18 +630,45 @@ static NSString *WorkDir(void) {
 @interface AppDelegate : UIResponder <UIApplicationDelegate>
 @end
 
-@implementation AppDelegate
-- (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts {
+static void openLogFile(void) {
     NSString *logPath = [DocsDir() stringByAppendingPathComponent:@"fairplayed.log"];
     if (![NSFileManager.defaultManager fileExistsAtPath:logPath]) [NSData.data writeToFile:logPath atomically:NO];
     gLogFile = [NSFileHandle fileHandleForWritingAtPath:logPath];
     [gLogFile seekToEndOfFile];
+}
+
+@implementation AppDelegate
+- (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts {
+    openLogFile();
+    if (NSProcessInfo.processInfo.environment[@"FPD_AUTORUN"]) {
+        __block UIBackgroundTaskIdentifier launchBg = [app beginBackgroundTaskWithName:@"FairPlayedLaunch" expirationHandler:^{
+            if (launchBg != UIBackgroundTaskInvalid) {
+                [app endBackgroundTask:launchBg];
+                launchBg = UIBackgroundTaskInvalid;
+            }
+        }];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [FPRunner runEnvironment];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (launchBg != UIBackgroundTaskInvalid) {
+                    [app endBackgroundTask:launchBg];
+                    launchBg = UIBackgroundTaskInvalid;
+                }
+            });
+        });
+    }
     return YES;
 }
 @end
 
 int main(int argc, char *argv[]) {
     @autoreleasepool {
+        NSDictionary *env = NSProcessInfo.processInfo.environment;
+        if (env[@"FPD_AUTORUN"] && env[@"FPD_HEADLESS"]) {
+            openLogFile();
+            [FPRunner runEnvironment];
+            return 0;
+        }
         return UIApplicationMain(argc, argv, nil, NSStringFromClass(AppDelegate.class));
     }
 }
