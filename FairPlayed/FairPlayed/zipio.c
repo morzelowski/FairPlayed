@@ -258,27 +258,40 @@ int zip_create_from_dir(const char *src_dir, const char *zip_path, char *err, si
         if ((uint64_t)st->st_size >= 0xFFF00000ull) { rc = -1; snprintf(err, errlen, "file too large for non-zip64 entry: %s", rel); break; }
         int ifd = open(e->fts_path, O_RDONLY);
         if (ifd < 0) { rc = -1; snprintf(err, errlen, "open %s: %s", rel, strerror(errno)); break; }
-        w->method = 8;
+        const char *lvl_env = getenv("FPD_ZIP_LEVEL");
+        int level = lvl_env ? atoi(lvl_env) : 6;
+        if (level < 0) level = 0; else if (level > 9) level = 9;
+        w->method = (level == 0) ? 0 : 8;
         write_local(f, w);
         uint64_t data_start = (uint64_t)ftello(f);
-        z_stream zs; memset(&zs, 0, sizeof zs);
-        deflateInit2(&zs, 6, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY);
         uLong c = crc32(0, Z_NULL, 0);
-        ssize_t r; int flush = Z_NO_FLUSH;
-        do {
-            r = read(ifd, in, CHUNK);
-            if (r < 0) { rc = -1; break; }
-            c = crc32(c, in, (uInt)r);
-            w->usize += (uint64_t)r;
-            zs.next_in = in; zs.avail_in = (uInt)r;
-            flush = r == 0 ? Z_FINISH : Z_NO_FLUSH;
+        ssize_t r;
+        if (level == 0) {
+            while ((r = read(ifd, in, CHUNK)) > 0) {
+                c = crc32(c, in, (uInt)r);
+                w->usize += (uint64_t)r;
+                if (fwrite(in, 1, (size_t)r, f) != (size_t)r) { rc = -1; break; }
+            }
+            if (r < 0) rc = -1;
+        } else {
+            z_stream zs; memset(&zs, 0, sizeof zs);
+            deflateInit2(&zs, level, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY);
+            int flush = Z_NO_FLUSH;
             do {
-                zs.next_out = outb; zs.avail_out = CHUNK;
-                deflate(&zs, flush);
-                fwrite(outb, 1, CHUNK - zs.avail_out, f);
-            } while (zs.avail_out == 0);
-        } while (flush != Z_FINISH);
-        deflateEnd(&zs);
+                r = read(ifd, in, CHUNK);
+                if (r < 0) { rc = -1; break; }
+                c = crc32(c, in, (uInt)r);
+                w->usize += (uint64_t)r;
+                zs.next_in = in; zs.avail_in = (uInt)r;
+                flush = r == 0 ? Z_FINISH : Z_NO_FLUSH;
+                do {
+                    zs.next_out = outb; zs.avail_out = CHUNK;
+                    deflate(&zs, flush);
+                    fwrite(outb, 1, CHUNK - zs.avail_out, f);
+                } while (zs.avail_out == 0);
+            } while (flush != Z_FINISH);
+            deflateEnd(&zs);
+        }
         close(ifd);
         w->crc = (uint32_t)c;
         w->csize = (uint64_t)ftello(f) - data_start;
