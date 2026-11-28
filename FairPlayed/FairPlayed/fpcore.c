@@ -273,9 +273,14 @@ void fp_attempt_describe(const fp_attempt_t *a, char *buf, size_t len) {
 
 static bool attempt_looks_decrypted(const fp_attempt_t *a) {
     // Encrypted text has ~8.0 bits/byte regardless of size; decrypted arm64 code stays below 7.5.
-    // Require only one new RET/PACIBSP word so tiny (1-page) binaries are not rejected.
+    // Exceptions handled:
+    // 1. White-box/lookup-table binaries: plaintext entropy > 7.5, but >= 10 new RET/PACIBSP instructions appear.
+    // 2. Binary-rearranged apps (e.g. __KS_TEXT): __TEXT holds only metadata/const/unwind tables (no __text,
+    //    so 0 new RET/PACIBSP words), while FairPlay decryption drops entropy from > 7.9 to < 7.2.
     return a->mremap_ret == 0 && a->pages_ok == a->pages_total && a->changed &&
-           a->ent_before > 7.9 && a->ent_after < 7.5 && a->ret_after > a->ret_before;
+           a->ent_before > 7.9 &&
+           ((a->ent_after < 7.5 && (a->ret_after > a->ret_before || a->ent_after < 7.2)) ||
+            (a->ret_after > a->ret_before && (a->ret_after - a->ret_before) >= 10 && a->ent_after < a->ent_before));
 }
 
 int fp_probe_file(const char *path, const int *modes, int nmodes, fp_log_t log, void *ctx) {
