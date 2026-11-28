@@ -456,20 +456,45 @@ static NSString *WorkDir(void) {
 }
 
 + (void)runEnvironment {
-    NSDictionary *env = NSProcessInfo.processInfo.environment;
-    NSString *mode = env[@"FPD_AUTORUN"];
-    if (!mode) return;
-    [self logEnvironment];
-    if ([mode isEqualToString:@"installed"] || [mode isEqualToString:@"all"])
-        [self probeInstalledAppsMatching:env[@"FPD_FILTER"] export:env[@"FPD_EXPORT"] != nil];
-    if ([mode isEqualToString:@"embedded"] || [mode isEqualToString:@"all"])
-        [self embeddedExperiment];
-    if ([mode isEqualToString:@"export"])
-        [self embeddedExport];
-    if ([mode isEqualToString:@"ipa"] || [mode isEqualToString:@"all"])
-        [self processAllDocumentsIPAs];
-    FPLog(@"== autorun finished ==");
-    if (env[@"FPD_EXIT"]) exit(0);
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSDictionary *env = NSProcessInfo.processInfo.environment;
+        NSString *mode = env[@"FPD_AUTORUN"];
+        if (!mode) return;
+        __block UIBackgroundTaskIdentifier bgTask = UIBackgroundTaskInvalid;
+        BOOL useUIKitBg = (env[@"FPD_HEADLESS"] == nil);
+        if (useUIKitBg) {
+            void (^startBg)(void) = ^{
+                bgTask = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"FairPlayedAutorun" expirationHandler:^{
+                    if (bgTask != UIBackgroundTaskInvalid) {
+                        [UIApplication.sharedApplication endBackgroundTask:bgTask];
+                        bgTask = UIBackgroundTaskInvalid;
+                    }
+                }];
+            };
+            if ([NSThread isMainThread]) startBg();
+            else dispatch_sync(dispatch_get_main_queue(), startBg);
+        }
+        [self logEnvironment];
+        if ([mode isEqualToString:@"installed"] || [mode isEqualToString:@"all"])
+            [self probeInstalledAppsMatching:env[@"FPD_FILTER"] export:env[@"FPD_EXPORT"] != nil];
+        if ([mode isEqualToString:@"embedded"] || [mode isEqualToString:@"all"])
+            [self embeddedExperiment];
+        if ([mode isEqualToString:@"export"])
+            [self embeddedExport];
+        if ([mode isEqualToString:@"ipa"] || [mode isEqualToString:@"all"])
+            [self processAllDocumentsIPAs];
+        FPLog(@"== autorun finished ==");
+        if (useUIKitBg) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (bgTask != UIBackgroundTaskInvalid) {
+                    [UIApplication.sharedApplication endBackgroundTask:bgTask];
+                    bgTask = UIBackgroundTaskInvalid;
+                }
+            });
+        }
+        if (env[@"FPD_EXIT"]) exit(0);
+    });
 }
 
 @end
@@ -576,18 +601,45 @@ static NSString *WorkDir(void) {
 @interface AppDelegate : UIResponder <UIApplicationDelegate>
 @end
 
-@implementation AppDelegate
-- (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts {
+static void openLogFile(void) {
     NSString *logPath = [DocsDir() stringByAppendingPathComponent:@"fairplayed.log"];
     if (![NSFileManager.defaultManager fileExistsAtPath:logPath]) [NSData.data writeToFile:logPath atomically:NO];
     gLogFile = [NSFileHandle fileHandleForWritingAtPath:logPath];
     [gLogFile seekToEndOfFile];
+}
+
+@implementation AppDelegate
+- (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts {
+    openLogFile();
+    if (NSProcessInfo.processInfo.environment[@"FPD_AUTORUN"]) {
+        __block UIBackgroundTaskIdentifier launchBg = [app beginBackgroundTaskWithName:@"FairPlayedLaunch" expirationHandler:^{
+            if (launchBg != UIBackgroundTaskInvalid) {
+                [app endBackgroundTask:launchBg];
+                launchBg = UIBackgroundTaskInvalid;
+            }
+        }];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [FPRunner runEnvironment];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (launchBg != UIBackgroundTaskInvalid) {
+                    [app endBackgroundTask:launchBg];
+                    launchBg = UIBackgroundTaskInvalid;
+                }
+            });
+        });
+    }
     return YES;
 }
 @end
 
 int main(int argc, char *argv[]) {
     @autoreleasepool {
+        NSDictionary *env = NSProcessInfo.processInfo.environment;
+        if (env[@"FPD_AUTORUN"] && env[@"FPD_HEADLESS"]) {
+            openLogFile();
+            [FPRunner runEnvironment];
+            return 0;
+        }
         return UIApplicationMain(argc, argv, nil, NSStringFromClass(AppDelegate.class));
     }
 }

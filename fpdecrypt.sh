@@ -153,14 +153,17 @@ fi
 [ -f "$IPA" ] || fail "IPA not found: $IPA"
 
 if [ -z "$DEVICE" ]; then
-  echo "==> Detecting a connected physical iPhone"
+  echo "==> Detecting a connected physical device"
   DEVICE_LIST="$(xcrun devicectl list devices 2>/dev/null || true)"
-  DEVICE_CANDIDATES="$(printf '%s\n' "$DEVICE_LIST" | grep -Eo '0000[[:xdigit:]]{4}-[[:xdigit:]]{16}' | sort -u || true)"
+  DEVICE_CANDIDATES="$(printf '%s\n' "$DEVICE_LIST" | grep -E '(^|[[:space:]])available([[:space:]]|\(|$)' | grep -Eo '0000[[:xdigit:]]{4}-[[:xdigit:]]{16}|[[:xdigit:]]{40}' | sort -u || true)"
+  if [ -z "$DEVICE_CANDIDATES" ]; then
+    DEVICE_CANDIDATES="$(printf '%s\n' "$DEVICE_LIST" | grep -Eo '0000[[:xdigit:]]{4}-[[:xdigit:]]{16}|[[:xdigit:]]{40}' | sort -u || true)"
+  fi
   DEVICE_COUNT="$(printf '%s\n' "$DEVICE_CANDIDATES" | sed '/^$/d' | wc -l | tr -d ' ')"
   if [ "$DEVICE_COUNT" = "1" ]; then
     DEVICE="$DEVICE_CANDIDATES"
   elif [ "$DEVICE_COUNT" = "0" ]; then
-    fail "no physical iPhone found; connect and unlock it, then use --device <udid>"
+    fail "no physical iOS/iPadOS device found; connect and unlock it, then use --device <udid>"
   else
     printf 'Multiple physical devices found:\n%s\n' "$DEVICE_CANDIDATES" >&2
     fail "select one with --device <udid>"

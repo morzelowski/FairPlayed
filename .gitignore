@@ -3,5 +3,6 @@
 FairPlayed/build/
 FairPlayed/payload/
 FairPlayed/out/
+FairPlayed/FairPlayed.xcodeproj/project.xcworkspace/
 *.ipa
 xcuserdata/
